@@ -5,6 +5,7 @@ import {
   TRUSTED_SOURCE_DOMAINS_STRICT,
   sanitizeBlockedSources,
 } from "./sources";
+import { openaiSearch, openaiStream } from "./openai";
 
 const HAIKU = "claude-haiku-4-5-20251001";
 const OPUS = "claude-opus-4-8";
@@ -278,6 +279,58 @@ async function withSearchFallback<T>(
   }
 }
 
+export type Provider = "claude" | "openai";
+
+/** 요청에 엔진 지정이 없을 때 쓰는 기본값. FACTCHECK_PROVIDER=openai 로 바꿀 수 있다. */
+export const DEFAULT_PROVIDER: Provider =
+  process.env.FACTCHECK_PROVIDER === "openai" ? "openai" : "claude";
+
+type Msg = { role: string; content: string };
+
+// 검색·정리 호출을 엔진별로 감싼다. tier "format"은 결과 정리(품질 우선), "light"는 대화·종합.
+interface Engine {
+  search(system: string, user: string, maxTokens: number, maxSearches: number, acc: CostAccumulator): Promise<string>;
+  stream(
+    system: string,
+    messages: Msg[],
+    maxTokens: number,
+    acc: CostAccumulator,
+    onDelta: (text: string) => void,
+    opts: { tier: "format" | "light"; maxSearches?: number },
+  ): Promise<string>;
+}
+
+function claudeEngine(): Engine {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) throw new Error("ANTHROPIC_API_KEY 미설정");
+  return {
+    search: (system, user, maxTokens, maxSearches, acc) =>
+      withSearchFallback(maxSearches, (tools) =>
+        callClaude(apiKey, HAIKU, system, user, maxTokens, acc, tools),
+      ),
+    stream: (system, messages, maxTokens, acc, onDelta, { tier, maxSearches }) => {
+      const model = tier === "format" ? OPUS : HAIKU;
+      if (maxSearches === undefined) {
+        return callClaudeStream(apiKey, model, system, messages, maxTokens, acc, onDelta);
+      }
+      return withSearchFallback(maxSearches, (tools) =>
+        callClaudeStream(apiKey, model, system, messages, maxTokens, acc, onDelta, tools),
+      );
+    },
+  };
+}
+
+const openaiEngine: Engine = {
+  search: (system, user, maxTokens, maxSearches, acc) =>
+    openaiSearch(system, user, maxTokens, maxSearches, acc),
+  stream: (system, messages, maxTokens, acc, onDelta, { maxSearches }) =>
+    openaiStream(system, messages, maxTokens, acc, onDelta, maxSearches),
+};
+
+function engineFor(provider: Provider): Engine {
+  return provider === "openai" ? openaiEngine : claudeEngine();
+}
+
 export interface FactcheckResult {
   markdown: string;
   retried: boolean;
@@ -293,37 +346,32 @@ export async function runFactcheckStream(
   text: string,
   title: string,
   h: StreamHandlers,
+  provider: Provider = DEFAULT_PROVIDER,
 ): Promise<FactcheckResult> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("ANTHROPIC_API_KEY 미설정");
+  const engine = engineFor(provider);
 
   const heading = title.trim() || "원고 팩트 검증 결과";
   const acc: CostAccumulator = { usd: 0, input_tokens: 0, output_tokens: 0 };
 
-  // 1단계: 팩트 추출 + 웹 검색 검증 (Haiku)
+  // 1단계: 팩트 추출 + 웹 검색 검증
   h.onStatus("웹에서 사실 확인 중…");
-  const raw = await withSearchFallback(12, (tools) =>
-    callClaude(
-      apiKey,
-      HAIKU,
-      FACTCHECK_SYSTEM,
-      `다음 원고의 팩트 요소를 추출하고 웹 검색으로 검증해주십시오. 원고 처음부터 끝까지 빠짐없이 모든 팩트 요소를 다루십시오(앞부분만 하고 끝내지 말 것):\n\n${text}`,
-      16000,
-      acc,
-      tools,
-    ),
+  const raw = await engine.search(
+    FACTCHECK_SYSTEM,
+    `다음 원고의 팩트 요소를 추출하고 웹 검색으로 검증해주십시오. 원고 처음부터 끝까지 빠짐없이 모든 팩트 요소를 다루십시오(앞부분만 하고 끝내지 말 것):\n\n${text}`,
+    16000,
+    12,
+    acc,
   );
 
-  // 2단계: 결과 정리 (Opus, 스트리밍)
+  // 2단계: 결과 정리 (스트리밍)
   h.onStatus("결과 정리 중…");
-  let markdown = await callClaudeStream(
-    apiKey,
-    OPUS,
+  let markdown = await engine.stream(
     FACTCHECK_FORMAT_SYSTEM,
     [{ role: "user", content: `"## ${heading}"를 제목으로 다음 팩트체크 결과를 정리해주십시오:\n\n${raw}` }],
     12000,
     acc,
     h.onDelta,
+    { tier: "format" },
   );
 
   // 3단계: "확인 필요" 항목 1회 추가 검증
@@ -335,27 +383,22 @@ export async function runFactcheckStream(
 
   if (unverified.trim()) {
     h.onStatus("'확인 필요' 항목 추가 검증 중…");
-    const retryRaw = await withSearchFallback(8, (tools) =>
-      callClaude(
-        apiKey,
-        HAIKU,
-        FACTCHECK_SYSTEM,
-        `아래 팩트 요소만 집중 검증하십시오.\n\n검증 대상:\n${unverified}\n\n원고:\n${text}`,
-        8000,
-        acc,
-        tools,
-      ),
+    const retryRaw = await engine.search(
+      FACTCHECK_SYSTEM,
+      `아래 팩트 요소만 집중 검증하십시오.\n\n검증 대상:\n${unverified}\n\n원고:\n${text}`,
+      8000,
+      8,
+      acc,
     );
     h.onStatus("추가 검증 결과 정리 중…");
     h.onDelta("\n\n");
-    const retryFmt = await callClaudeStream(
-      apiKey,
-      OPUS,
+    const retryFmt = await engine.stream(
       FACTCHECK_FORMAT_SYSTEM,
       [{ role: "user", content: `"## 추가 검증 결과"를 제목으로 다음 팩트체크 결과를 정리해주십시오:\n\n${retryRaw}` }],
       8000,
       acc,
       h.onDelta,
+      { tier: "format" },
     );
     markdown = `${markdown}\n\n${retryFmt}`;
     retried = true;
@@ -408,9 +451,9 @@ export async function runFactcheckChatStream(
   resultMarkdown: string,
   messages: ChatMessage[],
   onDelta: (text: string) => void,
+  provider: Provider = DEFAULT_PROVIDER,
 ): Promise<ChatResult> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("ANTHROPIC_API_KEY 미설정");
+  const engine = engineFor(provider);
 
   const acc: CostAccumulator = { usd: 0, input_tokens: 0, output_tokens: 0 };
   const contextBlock = `${
@@ -418,17 +461,13 @@ export async function runFactcheckChatStream(
   }[1차 팩트체크 결과]\n${resultMarkdown.trim()}`;
   const system = `${CHAT_SYSTEM}\n\n${contextBlock}`;
 
-  const reply = await withSearchFallback(3, (tools) =>
-    callClaudeStream(
-      apiKey,
-      HAIKU,
-      system,
-      messages.map((m) => ({ role: m.role, content: m.content })),
-      4000,
-      acc,
-      onDelta,
-      tools,
-    ),
+  const reply = await engine.stream(
+    system,
+    messages.map((m) => ({ role: m.role, content: m.content })),
+    4000,
+    acc,
+    onDelta,
+    { tier: "light", maxSearches: 3 },
   );
 
   const usdKrw = await getUsdKrwRate();
@@ -462,9 +501,9 @@ export async function runSynthesisStream(
   resultMarkdown: string,
   messages: ChatMessage[],
   onDelta: (text: string) => void,
+  provider: Provider = DEFAULT_PROVIDER,
 ): Promise<ChatResult> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("ANTHROPIC_API_KEY 미설정");
+  const engine = engineFor(provider);
 
   const acc: CostAccumulator = { usd: 0, input_tokens: 0, output_tokens: 0 };
   const convo = messages
@@ -474,14 +513,13 @@ export async function runSynthesisStream(
     originalText.trim() ? `[원본 원고]\n${originalText.trim()}\n\n` : ""
   }[1차 팩트체크 결과]\n${resultMarkdown.trim()}\n\n[추가 대화 검증]\n${convo}\n\n위 내용을 하나의 완성된 최종 보고서로 종합해주십시오.`;
 
-  const md = await callClaudeStream(
-    apiKey,
-    HAIKU,
+  const md = await engine.stream(
     SYNTHESIS_SYSTEM,
     [{ role: "user", content: userMsg }],
     8000,
     acc,
     onDelta,
+    { tier: "light" },
   );
 
   const usdKrw = await getUsdKrwRate();

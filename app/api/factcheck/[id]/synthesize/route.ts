@@ -48,6 +48,7 @@ export async function POST(
           record.markdown,
           parsed.data.messages,
           (text) => send({ type: "delta", text }),
+          record.provider ?? "claude",
         );
         const mergedCost = {
           input_tokens: record.cost.input_tokens + result.cost.input_tokens,

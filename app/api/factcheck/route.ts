@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { v4 as uuid } from "uuid";
 import { z } from "zod";
 import { persistRecord } from "@/lib/cache";
-import { runFactcheckStream } from "@/lib/factcheck";
+import { DEFAULT_PROVIDER, runFactcheckStream } from "@/lib/factcheck";
 import type { FactcheckRecord } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -11,6 +11,7 @@ export const maxDuration = 300;
 const Body = z.object({
   text: z.string().min(1).max(50000),
   title: z.string().max(200).optional(),
+  provider: z.enum(["claude", "openai"]).optional(),
 });
 
 function kstParts(): { dateKst: string; timeKst: string } {
@@ -40,6 +41,7 @@ export async function POST(req: Request) {
   // 서버는 끝까지 돌려 이 id로 저장하고, 클라이언트는 이 id로 결과를 폴링해 복구한다.
   const id = uuid();
   const title = parsed.data.title?.trim() || "원고 팩트 검증 결과";
+  const provider = parsed.data.provider ?? DEFAULT_PROVIDER;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -64,6 +66,7 @@ export async function POST(req: Request) {
             onStatus: (text) => send({ type: "status", text }),
             onDelta: (text) => send({ type: "delta", text }),
           },
+          provider,
         );
         const { dateKst, timeKst } = kstParts();
         const record: FactcheckRecord = {
@@ -74,6 +77,7 @@ export async function POST(req: Request) {
           dateKst,
           timeKst,
           retried: result.retried,
+          provider,
           cost: result.cost,
         };
         // 클라이언트 연결 여부와 무관하게 저장(핵심: 창을 벗어나도 결과 보존)

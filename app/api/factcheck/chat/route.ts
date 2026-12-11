@@ -17,6 +17,7 @@ const Body = z.object({
     )
     .min(1)
     .max(40),
+  provider: z.enum(["claude", "openai"]).optional(),
 });
 
 export async function POST(req: Request) {
@@ -38,6 +39,7 @@ export async function POST(req: Request) {
           parsed.data.markdown,
           parsed.data.messages,
           (text) => send({ type: "delta", text }),
+          parsed.data.provider,
         );
         send({
           type: "done",
