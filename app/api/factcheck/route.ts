@@ -11,7 +11,7 @@ export const maxDuration = 300;
 const Body = z.object({
   text: z.string().min(1).max(50000),
   title: z.string().max(200).optional(),
-  provider: z.enum(["claude", "openai"]).optional(),
+  provider: z.enum(["hybrid", "claude", "openai"]).optional(),
 });
 
 function kstParts(): { dateKst: string; timeKst: string } {

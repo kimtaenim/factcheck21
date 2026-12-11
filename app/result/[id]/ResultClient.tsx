@@ -112,7 +112,6 @@ export function ResultClient({ initialRecord }: Props) {
               <FactChat
                 factId={record.id}
                 baseMarkdown={record.markdown}
-                provider={record.provider ?? "claude"}
                 onSynthesized={(md, cost) =>
                   setRecord((prev) =>
                     prev ? { ...prev, markdown: md, cost, synthesized: true } : prev,

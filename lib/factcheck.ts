@@ -312,11 +312,14 @@ async function withSearchFallback<T>(
   }
 }
 
-export type Provider = "claude" | "openai";
+// hybrid: 웹 검색·판정은 OpenAI(한국 언론 기사 검색이 잘 됨), 결과 정리·종합은 Claude.
+export type Provider = "hybrid" | "claude" | "openai";
 
-/** 요청에 엔진 지정이 없을 때 쓰는 기본값. FACTCHECK_PROVIDER=openai 로 바꿀 수 있다. */
+/** 기본 엔진. FACTCHECK_PROVIDER=claude|openai 로 한쪽만 쓰게 바꿀 수 있다. */
 export const DEFAULT_PROVIDER: Provider =
-  process.env.FACTCHECK_PROVIDER === "openai" ? "openai" : "claude";
+  process.env.FACTCHECK_PROVIDER === "claude" || process.env.FACTCHECK_PROVIDER === "openai"
+    ? process.env.FACTCHECK_PROVIDER
+    : "hybrid";
 
 type Msg = { role: string; content: string };
 
@@ -365,8 +368,21 @@ const openaiEngine: Engine = {
     openaiStream(system, messages, maxTokens, acc, onDelta, maxSearches),
 };
 
+function hybridEngine(): Engine {
+  const claude = claudeEngine();
+  return {
+    search: openaiEngine.search,
+    stream: (system, messages, maxTokens, acc, onDelta, opts) =>
+      opts.maxSearches !== undefined
+        ? openaiEngine.stream(system, messages, maxTokens, acc, onDelta, opts)
+        : claude.stream(system, messages, maxTokens, acc, onDelta, opts),
+  };
+}
+
 function engineFor(provider: Provider): Engine {
-  return provider === "openai" ? openaiEngine : claudeEngine();
+  if (provider === "openai") return openaiEngine;
+  if (provider === "claude") return claudeEngine();
+  return hybridEngine();
 }
 
 export interface FactcheckResult {

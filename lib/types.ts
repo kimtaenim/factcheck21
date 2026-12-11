@@ -15,7 +15,7 @@ export interface FactcheckRecord {
   retried: boolean;
   synthesized?: boolean;
   /** 검증에 쓴 엔진. 없으면 예전 레코드(Claude). */
-  provider?: "claude" | "openai";
+  provider?: "hybrid" | "claude" | "openai";
   cost: FactcheckCost;
 }
 

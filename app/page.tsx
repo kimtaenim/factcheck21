@@ -13,13 +13,6 @@ import type { FactcheckCost, RecentSummary } from "@/lib/types";
 
 const DRAFT_KEY = "factcheck:draft";
 const PENDING_KEY = "factcheck:pending"; // 진행 중인 검증 job (창을 벗어나도 복구용)
-const PROVIDER_KEY = "factcheck:provider";
-
-type Provider = "claude" | "openai";
-const PROVIDERS: { id: Provider; label: string }[] = [
-  { id: "openai", label: "OpenAI (GPT)" },
-  { id: "claude", label: "Claude" },
-];
 
 interface DoneResult {
   id: string;
@@ -49,22 +42,6 @@ export default function HomePage() {
   // 대화형 추가 팩트체크 (FactChat 컴포넌트로 분리)
   const [ranText, setRanText] = useState("");
   const [synthesized, setSynthesized] = useState(false);
-  const [provider, setProvider] = useState<Provider>("openai");
-  const [ranProvider, setRanProvider] = useState<Provider>("openai");
-
-  useEffect(() => {
-    try {
-      const v = localStorage.getItem(PROVIDER_KEY);
-      if (v === "claude" || v === "openai") setProvider(v);
-    } catch {}
-  }, []);
-
-  const pickProvider = (p: Provider) => {
-    setProvider(p);
-    try {
-      localStorage.setItem(PROVIDER_KEY, p);
-    } catch {}
-  };
 
   const refreshRecent = useCallback(async () => {
     const res = await fetch("/api/recent", { cache: "no-store" });
@@ -106,7 +83,6 @@ export default function HomePage() {
             });
             setSaved(false);
             setRanText("");
-            setRanProvider(rec.provider === "claude" ? "claude" : "openai");
             setResuming(false);
             clearPending();
             refreshRecent();
@@ -185,13 +161,12 @@ export default function HomePage() {
     setShareUrl("");
     setSaved(false);
     setRanText(text.trim());
-    setRanProvider(provider);
     setSynthesized(false);
     try {
       const res = await fetch("/api/factcheck", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: text.trim(), title: title.trim() || undefined, provider }),
+        body: JSON.stringify({ text: text.trim(), title: title.trim() || undefined }),
       });
       if (!res.ok || !res.body) {
         let msg = "팩트체크에 실패했습니다.";
@@ -369,26 +344,6 @@ export default function HomePage() {
         </section>
 
         <section className="mb-6">
-          <div className="mb-3 flex items-center justify-center gap-2" role="radiogroup" aria-label="검색 엔진">
-            <span className="text-[12px] text-zinc-500">검색 엔진</span>
-            {PROVIDERS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                role="radio"
-                aria-checked={provider === p.id}
-                onClick={() => pickProvider(p.id)}
-                disabled={running || resuming}
-                className={`rounded-full border px-3 py-1.5 text-[13px] transition disabled:opacity-50 ${
-                  provider === p.id
-                    ? "border-mint-400 bg-mint-400 text-white"
-                    : "border-zinc-200 bg-white text-zinc-600"
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
           <button
             type="button"
             onClick={run}
@@ -406,7 +361,7 @@ export default function HomePage() {
             <p className="mt-3 text-center text-[13px] text-red-600">{error}</p>
           )}
           <p className="mt-3 text-center text-[11px] text-zinc-400">
-            웹 검색 + {provider === "openai" ? "OpenAI GPT" : "Claude"} 호출. 환율 1 USD = ₩
+            웹 검색(OpenAI) + 결과 정리(Claude) 호출. 환율 1 USD = ₩
             {(fxRate ?? 1400).toLocaleString()} 기준 비용 표시. (매일 갱신)
           </p>
         </section>
@@ -488,7 +443,6 @@ export default function HomePage() {
               factId={result.id}
               baseMarkdown={result.markdown}
               originalText={ranText}
-              provider={ranProvider}
               onSynthesized={(md, cost) => {
                 setResult((prev) => (prev ? { ...prev, markdown: md, cost } : prev));
                 setSynthesized(true);

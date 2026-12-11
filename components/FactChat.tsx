@@ -20,8 +20,6 @@ interface Props {
   originalText?: string;
   /** 종합 완료 시 부모가 결과/배지를 갱신하도록 콜백 */
   onSynthesized?: (markdown: string, cost: FactcheckCost) => void;
-  /** 추가 검증에 쓸 엔진 (원래 검증과 같은 엔진) */
-  provider?: "claude" | "openai";
 }
 
 async function readStream(
@@ -52,7 +50,7 @@ async function readStream(
   }
 }
 
-export function FactChat({ factId, baseMarkdown, originalText, onSynthesized, provider }: Props) {
+export function FactChat({ factId, baseMarkdown, originalText, onSynthesized }: Props) {
   const [chat, setChat] = useState<ChatTurn[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatRunning, setChatRunning] = useState(false);
@@ -96,7 +94,6 @@ export function FactChat({ factId, baseMarkdown, originalText, onSynthesized, pr
           text: originalText || undefined,
           markdown: baseMarkdown,
           messages: next,
-          provider,
         }),
       });
       if (!res.ok || !res.body) {
