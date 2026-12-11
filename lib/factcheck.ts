@@ -7,16 +7,54 @@ import {
 } from "./sources";
 import { openaiSearch, openaiStream } from "./openai";
 
-const HAIKU = "claude-haiku-4-5-20251001";
-const OPUS = "claude-opus-4-8";
+const HAIKU = "claude-haiku-5-5";
+const OPUS = "claude-opus-5-5";
 
 const PRICE: Record<string, { in: number; out: number }> = {
-  [HAIKU]: { in: 1, out: 5 },
-  [OPUS]: { in: 5, out: 25 },
+  [HAIKU]: { in: 0.1, out: 0.5 },
+  [OPUS]: { in: 4, out: 20 },
 };
+
+type Effort = "low" | "medium" | "high";
+
+// 요청 공통 헤더. Opus 거절(refusal) 시 서버가 다른 모델로 자동 재시도하도록 fallback 베타를 켠다.
+function claudeHeaders(apiKey: string): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    "x-api-key": apiKey,
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "server-side-fallback-2026-07-01",
+  };
+}
+
+function claudeBody(
+  model: string,
+  system: string,
+  messages: unknown[],
+  maxTokens: number,
+  effort: Effort,
+  tools?: unknown[],
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model,
+    max_tokens: maxTokens,
+    system,
+    messages,
+    output_config: { effort },
+  };
+  if (model === OPUS) body.fallbacks = "default";
+  if (tools) body.tools = tools;
+  return body;
+}
+
+// 서버 측 검색 루프가 길어지면 pause_turn으로 끊겨 돌아온다. 그대로 이어 보내 끝까지 받는다.
+const MAX_CONTINUATIONS = 8;
+
+// 이 시간이 지나면 '확인 필요' 추가 검증을 생략한다.
+const RETRY_DEADLINE_MS = 140_000;
 const WEB_SEARCH_USD = 0.01; // $10 / 1,000 검색
 
-const FACTCHECK_SYSTEM = `원고에서 수치/통계, 인명, 날짜, 사건, 기관명을 추출하고 web_search로 검증하십시오.
+const FACTCHECK_SYSTEM = `원고에서 수치/통계, 인명, 날짜, 사건, 기관명을 추출하고 web_search로 검증하십시오. 검색 결과 요약만으로 판단이 어려우면 web_fetch로 해당 페이지 원문을 열어 확인하십시오(도구가 있을 때).
 
 절대 규칙:
 - 모든 출력은 반드시 한국어로 작성. 외국어 원문 그대로 출력 금지. 고유명사만 원어 병기 가능.
@@ -70,47 +108,49 @@ async function callClaude(
   apiKey: string,
   model: string,
   system: string,
-  userMessage: string,
+  messages: { role: string; content: unknown }[],
   maxTokens: number,
   acc: CostAccumulator,
+  effort: Effort,
   tools?: unknown[],
 ): Promise<string> {
-  const body: Record<string, unknown> = {
-    model,
-    max_tokens: maxTokens,
-    system,
-    messages: [{ role: "user", content: userMessage }],
-  };
-  if (tools) body.tools = tools;
+  const convo: { role: string; content: unknown }[] = [...messages];
+  const content: ContentBlock[] = [];
 
-  const resp = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify(body),
-  });
+  for (let turn = 0; ; turn++) {
+    const resp = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: claudeHeaders(apiKey),
+      body: JSON.stringify(claudeBody(model, system, convo, maxTokens, effort, tools)),
+    });
 
-  const data = await resp.json();
-  if (data.error) {
-    const msg = data.error.message || "Anthropic API 오류";
-    if (tools && resp.status === 400 && isDomainFilterRejection(msg)) throw new SearchFilterError(msg);
-    throw new Error(msg);
+    const data = await resp.json();
+    if (data.error) {
+      const msg = data.error.message || "Anthropic API 오류";
+      if (tools && resp.status === 400 && isDomainFilterRejection(msg)) throw new SearchFilterError(msg);
+      throw new Error(msg);
+    }
+
+    const usage: ClaudeUsage = data.usage ?? {};
+    const price = PRICE[model] ?? { in: 0, out: 0 };
+    const inTok = usage.input_tokens ?? 0;
+    const outTok = usage.output_tokens ?? 0;
+    acc.input_tokens += inTok;
+    acc.output_tokens += outTok;
+    acc.usd += (inTok * price.in + outTok * price.out) / 1_000_000;
+    acc.usd += (usage.server_tool_use?.web_search_requests ?? 0) * WEB_SEARCH_USD;
+
+    const blocks: ContentBlock[] = data.content ?? [];
+    if (blocks.some(isFilterTooLargeError)) throw new SearchFilterError("request_too_large");
+    content.push(...blocks);
+
+    if (data.stop_reason === "refusal") {
+      throw new Error("모델이 이 원고의 검증을 거절했습니다. 다른 엔진으로 시도해 주십시오.");
+    }
+    if (data.stop_reason !== "pause_turn" || turn >= MAX_CONTINUATIONS) break;
+    // 멈춘 응답을 그대로 assistant 턴으로 붙여 이어서 실행
+    convo.push({ role: "assistant", content: data.content });
   }
-
-  const usage: ClaudeUsage = data.usage ?? {};
-  const price = PRICE[model] ?? { in: 0, out: 0 };
-  const inTok = usage.input_tokens ?? 0;
-  const outTok = usage.output_tokens ?? 0;
-  acc.input_tokens += inTok;
-  acc.output_tokens += outTok;
-  acc.usd += (inTok * price.in + outTok * price.out) / 1_000_000;
-  acc.usd += (usage.server_tool_use?.web_search_requests ?? 0) * WEB_SEARCH_USD;
-
-  const content: ContentBlock[] = data.content ?? [];
-  if (content.some(isFilterTooLargeError)) throw new SearchFilterError("request_too_large");
 
   const text = content
     .filter((b) => b.type === "text")
@@ -159,24 +199,13 @@ async function callClaudeStream(
   maxTokens: number,
   acc: CostAccumulator,
   onTextDelta: (text: string) => void,
-  tools?: unknown[],
+  effort: Effort,
 ): Promise<string> {
-  const body: Record<string, unknown> = {
-    model,
-    max_tokens: maxTokens,
-    stream: true,
-    system,
-    messages,
-  };
-  if (tools) body.tools = tools;
+  const body = { ...claudeBody(model, system, messages, maxTokens, effort), stream: true };
 
   const resp = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
+    headers: claudeHeaders(apiKey),
     body: JSON.stringify(body),
   });
 
@@ -186,9 +215,6 @@ async function callClaudeStream(
       const j = await resp.json();
       if (j?.error?.message) errText = j.error.message;
     } catch {}
-    if (tools && resp.status === 400 && isDomainFilterRejection(errText)) {
-      throw new SearchFilterError(errText);
-    }
     throw new Error(errText);
   }
 
@@ -256,11 +282,18 @@ const SEARCH_FILTERS: Record<string, string[]>[] = [
   { blocked_domains: BLOCKED_SOURCE_DOMAINS },
 ];
 
+// 검색 결과 페이지 원문까지 읽을 수 있도록 web_fetch도 함께 준다(같은 도메인 필터 적용).
 const webSearchTool = (maxUses: number, level = 0) => [
   {
-    type: "web_search_20250305",
+    type: "web_search_20260318",
     name: "web_search",
     max_uses: maxUses,
+    ...SEARCH_FILTERS[level],
+  },
+  {
+    type: "web_fetch_20260318",
+    name: "web_fetch",
+    max_uses: Math.ceil(maxUses / 2),
     ...SEARCH_FILTERS[level],
   },
 ];
@@ -304,18 +337,23 @@ function claudeEngine(): Engine {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error("ANTHROPIC_API_KEY 미설정");
   return {
+    // 검색·판정은 Opus가 직접 한다(예전 Haiku 검색이 검증 품질을 깎던 원인).
     search: (system, user, maxTokens, maxSearches, acc) =>
       withSearchFallback(maxSearches, (tools) =>
-        callClaude(apiKey, HAIKU, system, user, maxTokens, acc, tools),
+        callClaude(apiKey, OPUS, system, [{ role: "user", content: user }], maxTokens, acc, "high", tools),
       ),
-    stream: (system, messages, maxTokens, acc, onDelta, { tier, maxSearches }) => {
-      const model = tier === "format" ? OPUS : HAIKU;
-      if (maxSearches === undefined) {
-        return callClaudeStream(apiKey, model, system, messages, maxTokens, acc, onDelta);
+    stream: async (system, messages, maxTokens, acc, onDelta, { tier, maxSearches }) => {
+      if (maxSearches !== undefined) {
+        // 검색이 끼는 대화는 pause_turn 이어받기가 필요해 비스트리밍으로 받고 한 번에 내보낸다.
+        const text = await withSearchFallback(maxSearches, (tools) =>
+          callClaude(apiKey, OPUS, system, messages, maxTokens, acc, "medium", tools),
+        );
+        onDelta(text);
+        return text;
       }
-      return withSearchFallback(maxSearches, (tools) =>
-        callClaudeStream(apiKey, model, system, messages, maxTokens, acc, onDelta, tools),
-      );
+      return tier === "format"
+        ? callClaudeStream(apiKey, OPUS, system, messages, maxTokens, acc, onDelta, "low")
+        : callClaudeStream(apiKey, HAIKU, system, messages, maxTokens, acc, onDelta, "medium");
     },
   };
 }
@@ -349,6 +387,7 @@ export async function runFactcheckStream(
   provider: Provider = DEFAULT_PROVIDER,
 ): Promise<FactcheckResult> {
   const engine = engineFor(provider);
+  const startedAt = Date.now();
 
   const heading = title.trim() || "원고 팩트 검증 결과";
   const acc: CostAccumulator = { usd: 0, input_tokens: 0, output_tokens: 0 };
@@ -358,8 +397,8 @@ export async function runFactcheckStream(
   const raw = await engine.search(
     FACTCHECK_SYSTEM,
     `다음 원고의 팩트 요소를 추출하고 웹 검색으로 검증해주십시오. 원고 처음부터 끝까지 빠짐없이 모든 팩트 요소를 다루십시오(앞부분만 하고 끝내지 말 것):\n\n${text}`,
-    16000,
-    12,
+    32000,
+    20,
     acc,
   );
 
@@ -381,13 +420,15 @@ export async function runFactcheckStream(
     .filter((l) => l.includes("확인 필요"))
     .join("\n");
 
-  if (unverified.trim()) {
+  // 서버 실행 제한(300초) 안에 저장까지 끝내도록, 1차 검증이 오래 걸렸으면 추가 검증은 건너뛴다.
+  const hasTime = Date.now() - startedAt < RETRY_DEADLINE_MS;
+  if (unverified.trim() && hasTime) {
     h.onStatus("'확인 필요' 항목 추가 검증 중…");
     const retryRaw = await engine.search(
       FACTCHECK_SYSTEM,
       `아래 팩트 요소만 집중 검증하십시오.\n\n검증 대상:\n${unverified}\n\n원고:\n${text}`,
-      8000,
-      8,
+      16000,
+      12,
       acc,
     );
     h.onStatus("추가 검증 결과 정리 중…");
@@ -464,10 +505,10 @@ export async function runFactcheckChatStream(
   const reply = await engine.stream(
     system,
     messages.map((m) => ({ role: m.role, content: m.content })),
-    4000,
+    16000,
     acc,
     onDelta,
-    { tier: "light", maxSearches: 3 },
+    { tier: "light", maxSearches: 5 },
   );
 
   const usdKrw = await getUsdKrwRate();
